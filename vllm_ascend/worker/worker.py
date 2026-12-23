@@ -203,6 +203,29 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
+def _log_npu_startup_info(device_index: int, snapshot: MemorySnapshot, world_size: int) -> None:
+    try:
+        name = current_platform.get_device_name(device_index)
+    except (AttributeError, RuntimeError):
+        name = "unknown"
+
+    try:
+        cann_version = torch_npu.npu.utils.get_cann_version()
+    except (AttributeError, RuntimeError):
+        cann_version = "unknown"
+
+    logger.info(
+        "NPU %d (%s, world size %d): %.2f GiB total, %.2f GiB free at startup. CANN: %s, torch-npu: %s",
+        device_index,
+        name,
+        world_size,
+        snapshot.total_memory / GiB_bytes,
+        snapshot.free_memory / GiB_bytes,
+        cann_version,
+        getattr(torch_npu, "__version__", "unknown"),
+    )
+
+
 def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """Return the smallest warmup memory budget among the ranks running the batch.
 
@@ -702,6 +725,7 @@ class NPUWorker(GPUWorker):
 
         # take current memory snapshot
         self.init_snapshot = MemorySnapshot(device=device)
+        _log_npu_startup_info(visible_device_index, self.init_snapshot, self.parallel_config.world_size)
         self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
         if self.init_snapshot.free_memory < self.requested_memory:
             GiB = lambda b: round(b / GiB_bytes, 2)

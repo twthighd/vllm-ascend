@@ -8,6 +8,7 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.sequence import IntermediateTensors
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from tests.ut.base import TestBase
@@ -663,14 +664,15 @@ class TestNPUWorker(TestBase):
 
         # Mock MemorySnapshot
         mock_snapshot = MagicMock()
-        mock_snapshot.free_memory = 1000
-        mock_snapshot.total_memory = 2000
+        mock_snapshot.free_memory = 3 * GiB_bytes // 2
+        mock_snapshot.total_memory = 2 * GiB_bytes
         mock_snapshot_cls.return_value = mock_snapshot
 
         # Make the bound visible NPU differ from local_rank to verify that
         # local communication setup follows the actual device binding.
         mock_current_platform.logical_device_id_to_visible_device_id.return_value = 1
         mock_current_platform.device_type = "npu"
+        mock_current_platform.get_device_name.return_value = "Ascend910B"
 
         # Create worker mock
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
@@ -690,12 +692,23 @@ class TestNPUWorker(TestBase):
             worker.cache_config.gpu_memory_utilization = 0.5
 
             # Test _init_device
+            worker.parallel_config.world_size = 2
             with (
                 patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
                 patch("vllm_ascend.worker.worker.set_random_seed") as seed,
+                patch("vllm_ascend.worker.worker.torch_npu") as backend,
+                patch("vllm_ascend.worker.worker.logger.info") as info,
             ):
+                backend.__version__ = "2.9.0"
+                backend.npu.utils.get_cann_version.return_value = "9.0.0"
                 result = worker._init_device()
 
+            mock_current_platform.get_device_name.assert_called_once_with(1)
+            self.assertIn(
+                "NPU 1 (Ascend910B, world size 2): 2.00 GiB total, 1.50 GiB free at startup. "
+                "CANN: 9.0.0, torch-npu: 2.9.0",
+                [entry.args[0] % entry.args[1:] for entry in info.call_args_list],
+            )
             # Both calls must use the mapped visible ordinal, not local_rank.
             mock_set_device.assert_called_once_with(torch.device("npu:1"))
             setup_endpoint.assert_called_once_with(1, worker.vllm_config.kv_transfer_config)
@@ -705,7 +718,26 @@ class TestNPUWorker(TestBase):
             mock_init_dist_env.assert_called_once()
             self.assertEqual(str(result), "npu:1")
             self.assertEqual(worker.init_snapshot, mock_snapshot)
-            self.assertEqual(worker.requested_memory, 2000 * 0.5)
+            self.assertEqual(worker.requested_memory, GiB_bytes)
+
+    def test_startup_info_without_runtime_metadata(self):
+        from vllm_ascend.worker.worker import _log_npu_startup_info
+
+        snapshot = SimpleNamespace(total_memory=8 * GiB_bytes, free_memory=0)
+        with (
+            patch("vllm_ascend.worker.worker.current_platform") as platform,
+            patch("vllm_ascend.worker.worker.torch_npu", SimpleNamespace()),
+            patch("vllm_ascend.worker.worker.logger.info") as info,
+        ):
+            platform.get_device_name.side_effect = RuntimeError("Device name unavailable")
+            _log_npu_startup_info(0, snapshot, 1)
+
+        fmt, *args = info.call_args.args
+        self.assertEqual(
+            fmt % tuple(args),
+            "NPU 0 (unknown, world size 1): 8.00 GiB total, 0.00 GiB free at startup. "
+            "CANN: unknown, torch-npu: unknown",
+        )
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
         from vllm_ascend.worker.worker import NPUWorker
